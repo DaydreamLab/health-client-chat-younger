@@ -6,6 +6,7 @@ import {
   AGENT_V2_ASK_GOALS_KEY,
   AGENT_V2_ASK_REPORT_KEY,
   AGENT_V2_ASK_VITALS_KEY,
+  AGENT_V2_BOUND_REPORT_STORAGE_KEY,
   AGENT_V2_CHOOSE_OPTION_KEY,
   AGENT_V2_CONFIRM_REPORT_DATE_KEY,
   AGENT_V2_EXPLAIN_HIGHLIGHTS_KEY,
@@ -18,9 +19,12 @@ import {
   agentV2ActionsToReplyActions,
   agentV2ApiBase,
   agentV2RequirementDone,
+  boundReportIdForConversation,
   buildAgentV2CtaMessageBody,
   buildAgentV2CtaSubmitBody,
   buildAgentV2ProfileChoiceCtaBody,
+  buildAgentV2TextMessageBody,
+  clearBoundReportForConversation,
   extractAgentV2Citations,
   hydrateAgentV2Messages,
   isAgentV2EnabledFlag,
@@ -29,8 +33,10 @@ import {
   isOfferRecommendAction,
   normalizeAgentV2Actions,
   normalizeAgentV2Missing,
+  parseAgentV2BoundReportMap,
   pickReadyHealthReportId,
-  resolveAgentV2ProfileCtaGapCode
+  resolveAgentV2ProfileCtaGapCode,
+  setBoundReportForConversation
 } from '../../app/utils/agent-v2'
 import { isAgentV2StreamingFlag } from '../../app/utils/agent-v2-stream'
 
@@ -206,6 +212,54 @@ describe('agent-v2 helpers', () => {
         value: 36
       }
     })
+  })
+
+  it('adds optional report_id only when a conversation-scoped bind is provided', () => {
+    expect(buildAgentV2TextMessageBody('我的報告已上傳')).toEqual({
+      text: '我的報告已上傳'
+    })
+    expect(buildAgentV2TextMessageBody('我的報告已上傳', {
+      reportId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+    })).toEqual({
+      text: '我的報告已上傳',
+      report_id: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+    })
+    expect(buildAgentV2TextMessageBody('hello', { reportId: '  ' })).toEqual({
+      text: 'hello'
+    })
+    expect(buildAgentV2CtaMessageBody('睡眠', {
+      action_key: 'ask_goals',
+      gap_code: 'goals',
+      value: ['sleep']
+    }, { reportId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb' })).toEqual({
+      content: '睡眠',
+      cta_answer: {
+        action_key: 'ask_goals',
+        gap_code: 'goals',
+        value: ['sleep']
+      },
+      report_id: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+    })
+  })
+
+  it('keeps bound report_id keyed by conversation (no cross-talk)', () => {
+    expect(AGENT_V2_BOUND_REPORT_STORAGE_KEY).toBe('candor.agent.v2.boundReportByConversation')
+    expect(parseAgentV2BoundReportMap(null)).toEqual({})
+    expect(parseAgentV2BoundReportMap('{bad')).toEqual({})
+    const map = setBoundReportForConversation(
+      {},
+      'v2cccccccc-cccc-cccc-cccc-cccccccccccc',
+      'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+    )
+    expect(boundReportIdForConversation(
+      map,
+      'v2cccccccc-cccc-cccc-cccc-cccccccccccc'
+    )).toBe('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb')
+    expect(boundReportIdForConversation(map, 'other-conversation')).toBeNull()
+    expect(boundReportIdForConversation(
+      clearBoundReportForConversation(map, 'v2cccccccc-cccc-cccc-cccc-cccccccccccc'),
+      'v2cccccccc-cccc-cccc-cccc-cccccccccccc'
+    )).toBeNull()
   })
 
   it('resolves profile CTA gap_code from gap_code／gaps／kind (not kind===profile)', () => {
@@ -792,6 +846,28 @@ describe('agent-v2 isolation wiring', () => {
     expect(chatPanel).toMatch(
       /async function bindAndInterpret[\s\S]*?if \(isAgentV2\.value\) \{[\s\S]*?await bindAgentV2Report/
     )
+  })
+
+  it('binds report_id on v2 messages after upload and clears it for a fresh conversation', () => {
+    expect(chatPanel).toMatch(/bindAgentV2ReportIdToConversation/)
+    expect(chatPanel).toMatch(/clearAgentV2BoundReportForConversation/)
+    expect(chatPanel).toMatch(/agentV2BoundReportId/)
+    expect(chatPanel).toMatch(/AGENT_V2_BOUND_REPORT_STORAGE_KEY/)
+    const bindIdx = chatPanel.indexOf('async function bindAgentV2Report')
+    expect(bindIdx).toBeGreaterThan(0)
+    const bindSlice = chatPanel.slice(bindIdx, bindIdx + 1800)
+    expect(bindSlice).toContain('bindAgentV2ReportIdToConversation')
+    expect(bindSlice).toMatch(/sendAgentV2Text\(ack,\s*\{\s*reportId\s*\}\)/)
+    const sendIdx = chatPanel.indexOf('async function sendAgentV2Text')
+    const sendSlice = chatPanel.slice(sendIdx, sendIdx + 2200)
+    expect(sendSlice).toContain('reportId')
+    expect(sendSlice).toMatch(/ctaAnswer:\s*opts\.ctaAnswer,\s*reportId/)
+    const resetIdx = chatPanel.indexOf('async function resetAgentV2Conversation')
+    const resetSlice = chatPanel.slice(resetIdx, resetIdx + 1200)
+    expect(resetSlice).toContain('clearAgentV2BoundReportForConversation')
+    const api = readFileSync(resolve('app/composables/useAgentV2Api.ts'), 'utf8')
+    expect(api).toMatch(/buildAgentV2TextMessageBody/)
+    expect(api).toMatch(/reportId:\s*opts\.reportId/)
   })
 
   it('leaves the default /chat page on the v1 ChatPanel path (no mode=v2)', () => {

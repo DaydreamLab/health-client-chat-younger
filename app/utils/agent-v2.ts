@@ -65,19 +65,48 @@ export interface AgentV2CtaAnswer {
   value: string | number | boolean | string[] | Record<string, unknown> | null
 }
 
+/**
+ * Optional fields for `POST …/messages` (and stream).
+ * `report_id` is session-bound (core meta.report_id); only send for the
+ * conversation that received the upload — never a stale member／journey report.
+ */
+export interface AgentV2MessageBodyOpts {
+  reportId?: string | null
+}
+
+function withOptionalReportId<T extends Record<string, unknown>>(
+  body: T,
+  opts: AgentV2MessageBodyOpts = {}
+): T & { report_id?: string } {
+  const reportId = typeof opts.reportId === 'string' ? opts.reportId.trim() : ''
+  if (!reportId) {
+    return body
+  }
+  return { ...body, report_id: reportId }
+}
+
+/** Body for a free-text turn on `POST …/messages` (and stream). */
+export function buildAgentV2TextMessageBody(
+  text: string,
+  opts: AgentV2MessageBodyOpts = {}
+): { text: string, report_id?: string } {
+  return withOptionalReportId({ text }, opts)
+}
+
 /** Body for a CTA answer turn on `POST …/messages` (and stream). */
 export function buildAgentV2CtaMessageBody(
   content: string,
-  ctaAnswer: AgentV2CtaAnswer
-): { content: string, cta_answer: AgentV2CtaAnswer } {
-  return {
+  ctaAnswer: AgentV2CtaAnswer,
+  opts: AgentV2MessageBodyOpts = {}
+): { content: string, cta_answer: AgentV2CtaAnswer, report_id?: string } {
+  return withOptionalReportId({
     content,
     cta_answer: {
       action_key: ctaAnswer.action_key,
       gap_code: ctaAnswer.gap_code,
       value: ctaAnswer.value
     }
-  }
+  }, opts)
 }
 
 /**
@@ -305,6 +334,82 @@ export const AGENT_V2_CONVERSATION_QUERY_KEY = 'agent_v2_conversation_id'
 
 /** localStorage key for the open v2 conversation id (isolated from journey). */
 export const AGENT_V2_CONVERSATION_STORAGE_KEY = 'candor.agent.v2.conversationId'
+
+/**
+ * localStorage map: conversationId → report_id bound for that v2 session.
+ * Cleared for a conversation when starting a fresh one; never seeded from
+ * journey.reportId or the member's latest report alone.
+ */
+export const AGENT_V2_BOUND_REPORT_STORAGE_KEY = 'candor.agent.v2.boundReportByConversation'
+
+/** Parse the bound-report map (invalid JSON → empty). */
+export function parseAgentV2BoundReportMap(raw: string | null | undefined): Record<string, string> {
+  if (!raw || typeof raw !== 'string') {
+    return {}
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {}
+    }
+    const out: Record<string, string> = {}
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const conversationId = String(key ?? '').trim()
+      const reportId = typeof value === 'string' ? value.trim() : ''
+      if (conversationId && reportId) {
+        out[conversationId] = reportId
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+/** Look up the report_id bound to a conversation (client-side). */
+export function boundReportIdForConversation(
+  map: Record<string, string>,
+  conversationId: string | null | undefined
+): string | null {
+  const id = String(conversationId ?? '').trim()
+  if (!id) {
+    return null
+  }
+  const reportId = map[id]
+  return typeof reportId === 'string' && reportId.trim() ? reportId.trim() : null
+}
+
+/** Bind report_id to a conversation in the map (returns a new object). */
+export function setBoundReportForConversation(
+  map: Record<string, string>,
+  conversationId: string,
+  reportId: string
+): Record<string, string> {
+  const id = conversationId.trim()
+  const bound = reportId.trim()
+  if (!id || !bound) {
+    return { ...map }
+  }
+  return { ...map, [id]: bound }
+}
+
+/** Drop a conversation's bound report (returns a new object). */
+export function clearBoundReportForConversation(
+  map: Record<string, string>,
+  conversationId: string | null | undefined
+): Record<string, string> {
+  const id = String(conversationId ?? '').trim()
+  if (!id || !(id in map)) {
+    return { ...map }
+  }
+  const next: Record<string, string> = {}
+  for (const [key, value] of Object.entries(map)) {
+    if (key !== id) {
+      next[key] = value
+    }
+  }
+  return next
+}
 
 /** Read v2 conversation id from a route query (never treat it as a v1 conversation id). */
 export function agentV2ConversationIdFromQuery(query: Record<string, unknown> | {

@@ -3,6 +3,7 @@ import type { ApiFailed, ApiSuccess } from '~/utils/candor-api'
 import {
   agentV2ApiBase,
   buildAgentV2CtaMessageBody,
+  buildAgentV2TextMessageBody,
   normalizeAgentV2Actions,
   normalizeAgentV2Missing,
   type AgentV2Conversation,
@@ -212,11 +213,12 @@ export function useAgentV2Api() {
   async function sendMessage(
     id: string,
     text: string,
-    opts: { ctaAnswer?: AgentV2CtaAnswer } = {}
+    opts: { ctaAnswer?: AgentV2CtaAnswer, reportId?: string | null } = {}
   ): Promise<AgentV2TurnResult> {
+    const bodyOpts = { reportId: opts.reportId }
     const body = opts.ctaAnswer
-      ? buildAgentV2CtaMessageBody(text, opts.ctaAnswer)
-      : { text }
+      ? buildAgentV2CtaMessageBody(text, opts.ctaAnswer, bodyOpts)
+      : buildAgentV2TextMessageBody(text, bodyOpts)
     const data = await request<unknown>(
       `/conversations/${encodeURIComponent(id)}/messages`,
       {
@@ -247,7 +249,7 @@ export function useAgentV2Api() {
     id: string,
     text: string,
     handlers: AgentV2StreamHandlers = {},
-    opts: { ctaAnswer?: AgentV2CtaAnswer } = {}
+    opts: { ctaAnswer?: AgentV2CtaAnswer, reportId?: string | null } = {}
   ): Promise<AgentV2TurnResult> {
     const config = useRuntimeConfig()
     if (!isAgentV2StreamingFlag(config.public.agentV2Streaming)) {
@@ -260,9 +262,10 @@ export function useAgentV2Api() {
     }
 
     const url = `${apiBase()}/conversations/${encodeURIComponent(id)}/messages/stream`
+    const bodyOpts = { reportId: opts.reportId }
     const body = opts.ctaAnswer
-      ? buildAgentV2CtaMessageBody(text, opts.ctaAnswer)
-      : { text }
+      ? buildAgentV2CtaMessageBody(text, opts.ctaAnswer, bodyOpts)
+      : buildAgentV2TextMessageBody(text, bodyOpts)
     try {
       const res = await fetch(url, {
         method: 'POST',

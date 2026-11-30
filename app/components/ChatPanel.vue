@@ -501,6 +501,7 @@ import {
 import {
   AGENT_V2_ASK_GOALS_KEY,
   AGENT_V2_ASK_VITALS_KEY,
+  AGENT_V2_BOUND_REPORT_STORAGE_KEY,
   AGENT_V2_CHOOSE_OPTION_KEY,
   AGENT_V2_CONFIRM_REPORT_DATE_KEY,
   AGENT_V2_CONVERSATION_QUERY_KEY,
@@ -508,13 +509,17 @@ import {
   AGENT_V2_EXPLAIN_HIGHLIGHTS_KEY,
   AGENT_V2_RECOMMENDATIONS_PATH,
   agentV2ActionsToReplyActions,
+  boundReportIdForConversation,
   buildAgentV2ProfileChoiceCtaBody,
+  clearBoundReportForConversation,
   extractAgentV2Citations,
   hydrateAgentV2Messages,
   isAgentV2ProfileCtaChooseOption,
   isConfirmReportDateAction,
+  parseAgentV2BoundReportMap,
   pickReadyHealthReportId,
   resolveAgentV2ProfileCtaGapCode,
+  setBoundReportForConversation,
   type AgentV2ConversationBundle,
   type AgentV2CtaAnswer,
   type AgentV2TurnResult
@@ -599,6 +604,12 @@ const viewMessages = ref<ChatMessage[]>([])
 /** Isolated transcript for `mode="v2"` (never touches journey store). */
 const agentV2Messages = ref<ChatMessage[]>([])
 const agentV2ConversationId = ref<string | null>(null)
+/**
+ * Session-bound report for the *current* v2 conversation only.
+ * Set on upload handoff; cleared on fresh conversation. Never seeded from
+ * journey.reportId alone (dock may still show a prior report).
+ */
+const agentV2BoundReportId = ref<string | null>(null)
 let pollGeneration = 0
 
 function focusChatInput() {
@@ -1184,9 +1195,57 @@ function writeAgentV2ConversationId(id: string | null) {
   }
 }
 
+function readAgentV2BoundReportMap(): Record<string, string> {
+  if (!import.meta.client) {
+    return {}
+  }
+  return parseAgentV2BoundReportMap(localStorage.getItem(AGENT_V2_BOUND_REPORT_STORAGE_KEY))
+}
+
+function writeAgentV2BoundReportMap(map: Record<string, string>) {
+  if (!import.meta.client) {
+    return
+  }
+  if (Object.keys(map).length === 0) {
+    localStorage.removeItem(AGENT_V2_BOUND_REPORT_STORAGE_KEY)
+    return
+  }
+  localStorage.setItem(AGENT_V2_BOUND_REPORT_STORAGE_KEY, JSON.stringify(map))
+}
+
+/** Restore client-side session bind for this conversation (not journey／latest). */
+function syncAgentV2BoundReportFromStorage(conversationId: string | null) {
+  agentV2BoundReportId.value = boundReportIdForConversation(
+    readAgentV2BoundReportMap(),
+    conversationId
+  )
+}
+
+function bindAgentV2ReportIdToConversation(conversationId: string, reportId: string) {
+  const trimmedReport = reportId.trim()
+  const trimmedConversation = conversationId.trim()
+  if (!trimmedReport || !trimmedConversation) {
+    return
+  }
+  agentV2BoundReportId.value = trimmedReport
+  writeAgentV2BoundReportMap(
+    setBoundReportForConversation(readAgentV2BoundReportMap(), trimmedConversation, trimmedReport)
+  )
+}
+
+function clearAgentV2BoundReportForConversation(conversationId: string | null) {
+  if (conversationId) {
+    writeAgentV2BoundReportMap(
+      clearBoundReportForConversation(readAgentV2BoundReportMap(), conversationId)
+    )
+  }
+  agentV2BoundReportId.value = null
+}
+
 function applyAgentV2Turn(turn: AgentV2TurnResult, opts: { appendUserText?: string } = {}) {
   agentV2ConversationId.value = turn.conversation_id
   writeAgentV2ConversationId(turn.conversation_id)
+  syncAgentV2BoundReportFromStorage(turn.conversation_id)
   failedAgentV2Retry.value = null
 
   if (opts.appendUserText) {
@@ -1231,6 +1290,7 @@ function applyAgentV2Bundle(
 ) {
   agentV2ConversationId.value = bundle.conversation.id
   writeAgentV2ConversationId(bundle.conversation.id)
+  syncAgentV2BoundReportFromStorage(bundle.conversation.id)
   failedAgentV2Retry.value = null
 
   const hydrated = hydrateAgentV2Messages(
@@ -1308,11 +1368,13 @@ async function bootAgentV2() {
         applyAgentV2Bundle(bundle)
         return
       } catch {
+        clearAgentV2BoundReportForConversation(stored)
         writeAgentV2ConversationId(null)
       }
     }
 
     // Create: allow top-level actions when greeting message omits them (LC4+).
+    // Fresh conversation starts unbound (do not copy journey.reportId).
     const created = await agentV2Api.createConversation()
     applyAgentV2Bundle(created, { useBundleActionsFallback: true })
   } catch {
@@ -1326,13 +1388,21 @@ async function bootAgentV2() {
 
 async function sendAgentV2Text(
   text: string,
-  opts: { alreadyAppendedUser?: boolean, ctaAnswer?: AgentV2CtaAnswer } = {}
+  opts: {
+    alreadyAppendedUser?: boolean
+    ctaAnswer?: AgentV2CtaAnswer
+    reportId?: string | null
+  } = {}
 ) {
   if (!text || pending.value || !agentV2ConversationId.value) {
     return
   }
   pending.value = true
   const conversationId = agentV2ConversationId.value
+  // Prefer explicit opts; else the conversation-scoped bind (never journey alone).
+  const reportId = opts.reportId !== undefined
+    ? opts.reportId
+    : agentV2BoundReportId.value
   let liveId: string | null = null
   try {
     // LY6: optional SSE when NUXT_PUBLIC_AGENT_V2_STREAMING=1; else sync.
@@ -1373,7 +1443,7 @@ async function sendAgentV2Text(
           setMessageText(liveId, full)
         }
       },
-      { ctaAnswer: opts.ctaAnswer }
+      { ctaAnswer: opts.ctaAnswer, reportId }
     )
     if (liveId) {
       // Drop the live bubble; applyAgentV2Turn will append the final assistant.
@@ -1434,6 +1504,9 @@ async function resetAgentV2Conversation() {
   resetting.value = true
   pending.value = false
   input.value = ''
+  // Drop session bind with the old conversation so the new one does not
+  // re-send a stale report_id (dock may still show journey.reportId).
+  clearAgentV2BoundReportForConversation(agentV2ConversationId.value)
   writeAgentV2ConversationId(null)
   agentV2ConversationId.value = null
   agentV2Messages.value = []
@@ -3812,8 +3885,10 @@ async function streamReportUploadedAck(): Promise<{ ok: boolean, assistantId: st
 
 /**
  * LY2: after member upload via v1 HealthReport API, open the shared dock and
- * refresh the v2 agent (probe sees the new report). Never attachReport /
- * ensureConversation / v1 stream.
+ * bind report_id on this v2 conversation (core meta.report_id via POST …/messages).
+ * Never attachReport / ensureConversation / v1 stream.
+ * Keep sending report_id on later messages in this conversation; core also
+ * persists the bind — a fresh conversation must not reuse this id.
  */
 async function bindAgentV2Report(reportId: string) {
   journey.reportId = reportId
@@ -3833,9 +3908,14 @@ async function bindAgentV2Report(reportId: string) {
     }
   }
 
-  // Tell the v2 loop a report is ready (core probe_requirements on next turn).
+  const conversationId = agentV2ConversationId.value
+  if (conversationId) {
+    bindAgentV2ReportIdToConversation(conversationId, reportId)
+  }
+
+  // Tell the v2 loop a report is ready (POST …/messages includes report_id).
   const ack = t('chat.reportUploadedAck')
-  await sendAgentV2Text(ack)
+  await sendAgentV2Text(ack, { reportId })
 }
 
 async function bindAndInterpret(reportId: string) {
