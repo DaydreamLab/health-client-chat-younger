@@ -763,10 +763,16 @@ test('agent v2 member upload uses v1 health-reports then refreshes v2 (no v1 con
     await route.fallback()
   })
 
-  // After upload, v2 sendMessage should fire (bindAgentV2Report ack).
+  // After upload, v2 sendMessage should fire with report_id (bindAgentV2Report ack).
+  const postUploadMessageBodies: Array<Record<string, unknown>> = []
   await page.route('**/api/v2/conversations/*/messages', async (route) => {
     if (route.request().method() === 'POST' && sawHealthReportPost) {
       v2MessageAfterUpload = true
+      try {
+        postUploadMessageBodies.push(route.request().postDataJSON() as Record<string, unknown>)
+      } catch {
+        // ignore malformed body
+      }
     }
     await route.fallback()
   })
@@ -799,6 +805,62 @@ test('agent v2 member upload uses v1 health-reports then refreshes v2 (no v1 con
   await expect.poll(() => sawHealthReportPost).toBe(true)
   await expect.poll(() => v2MessageAfterUpload).toBe(true)
   expect(sawV1Conversation).toBe(false)
+  await expect.poll(() => postUploadMessageBodies.length).toBeGreaterThan(0)
+  expect(postUploadMessageBodies[0]).toMatchObject({
+    report_id: uploadedReportId
+  })
+})
+
+test('agent v2 fresh conversation does not send stale report_id without upload', async ({
+  page,
+  goto
+}) => {
+  await mockAgentV2Api(page, 'gathering')
+
+  const staleReportId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+  const messageBodies: Array<Record<string, unknown>> = []
+
+  await page.addInitScript((reportId) => {
+    localStorage.setItem('candor.unpaid.journey', JSON.stringify({
+      conversationId: null,
+      reportId,
+      hasAnalysis: true,
+      reportDockOpen: false,
+      reportDockCollapsed: false,
+      reportInterpretSent: false,
+      reportAskActive: false,
+      conversationPath: null,
+      messages: []
+    }))
+    // Stale bind from a previous conversation must not leak into a new one.
+    localStorage.setItem(
+      'candor.agent.v2.boundReportByConversation',
+      JSON.stringify({ 'old-v2-conversation': reportId })
+    )
+  }, staleReportId)
+
+  await page.route('**/api/v2/conversations/*/messages', async (route) => {
+    if (route.request().method() === 'POST') {
+      try {
+        messageBodies.push(route.request().postDataJSON() as Record<string, unknown>)
+      } catch {
+        // ignore
+      }
+    }
+    await route.fallback()
+  })
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  await goto('/chat/v2', { waitUntil: 'hydration' })
+  await expect(page.getByTestId('chat-transcript')).toBeVisible({ timeout: 15_000 })
+
+  await page.getByTestId('chat-input').fill('你好')
+  await page.getByTestId('chat-send').click()
+
+  await expect.poll(() => messageBodies.length).toBeGreaterThan(0)
+  for (const body of messageBodies) {
+    expect(body).not.toHaveProperty('report_id')
+  }
 })
 
 test('existing home and chat surfaces have no agent v2 entry', async ({ page, goto }) => {
