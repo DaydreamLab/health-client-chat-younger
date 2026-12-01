@@ -149,8 +149,8 @@ export async function mockAgentV2Api(
     : 'collecting'
 
   // One turn: vitals + upload + date confirm.
-  // ask_goal alone would set goalSelectActive and hide upload (same as v1 gate);
-  // goals projection is covered in unit tests + a dedicated e2e below.
+  // ask_goal is covered in unit tests + a dedicated goals e2e below (not mixed
+  // here so this turn stays focused on vitals／ask_report／confirm_report_date).
   const collectingActions: MockAction[] = [
     {
       key: 'ask_vitals',

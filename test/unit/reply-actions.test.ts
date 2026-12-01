@@ -1572,8 +1572,31 @@ describe('buildTurnActionsVisibility — reply_actions dedupe vs legacy', () => 
     // Latest: own RA only — do not lift bank height numpad.
     expect(onStream.vitalsFields).toEqual([])
     expect(onStream.showViewRecommend).toBe(true)
-    // hasReportAnalysis suppresses upload even when ask_report is present.
-    expect(onStream.showUpload).toBe(false)
+    // ask_report on this turn paints upload even when hasReportAnalysis is true
+    // (dock／member history must not suppress core's ask).
+    expect(onStream.showUpload).toBe(true)
+  })
+
+  it('member historical analysis + unbound conversation + ask_report → show upload', () => {
+    // Mirrors agent v2: restoreAgentV2ReportDock sets hasAnalysis from any ready
+    // member report, but this conversation has no bound report_id and core still
+    // sends ask_report for the current turn.
+    const msg = assistant('latest', {
+      replyActions: ra({ actions: [{ type: 'ask_report', payload: {} }] })
+    })
+    const v = buildTurnActionsVisibility({
+      message: msg,
+      ctx: baseCtx({
+        hasReportAnalysis: true,
+        lastAssistantId: 'latest',
+        goalSelectActive: false
+      }),
+      goalOptions: [],
+      needsMultiConfirm: false,
+      expertReviewStatus: 'none'
+    })
+    expect(v.showUpload).toBe(true)
+    expect(v.showViewRecommend).toBe(false)
   })
 
   it('latest ask_vitals shows own fields only (no older bank gap mixed in)', () => {
