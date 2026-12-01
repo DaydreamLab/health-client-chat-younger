@@ -2,6 +2,12 @@
  * Optional Agent v2 SSE client (LY6／LC7).
  * Default sync path stays; streaming is opt-in and falls back on 404／non-SSE.
  * Fake／mock tests never hit a real model.
+ *
+ * Core SSE shape (spec 35):
+ * - event: reply_delta   data: {"text":"…"}
+ * - event: turn_completed data: same as POST …/messages `data`
+ * - event: done          data: {"ok":true}
+ * Legacy／v1-like aliases (`delta`／`replace`／`done` with full turn) still work.
  */
 
 import {
@@ -19,6 +25,22 @@ export interface AgentV2StreamHandlers {
   onReplace?: (text: string) => void
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** True when payload looks like a sync turn (has reply／conversation_id／actions). */
+export function isAgentV2TurnPayload(raw: unknown): boolean {
+  if (!isRecord(raw)) {
+    return false
+  }
+  if ('reply' in raw || 'actions' in raw || 'missing' in raw || 'state' in raw) {
+    return true
+  }
+  // conversation_id alone is not enough — turn_started also has it.
+  return typeof raw.reply === 'object' || typeof raw.text === 'string'
+}
+
 function parseTurnFromDone(raw: unknown, conversationId: string): AgentV2TurnResult {
   if (!raw || typeof raw !== 'object') {
     return {
@@ -32,7 +54,9 @@ function parseTurnFromDone(raw: unknown, conversationId: string): AgentV2TurnRes
   const replyRaw = (raw as { reply?: unknown }).reply
   const replyText = replyRaw && typeof replyRaw === 'object'
     ? String((replyRaw as { text?: unknown }).text ?? '').trim()
-    : String((raw as { text?: unknown }).text ?? '').trim()
+    : typeof replyRaw === 'string'
+      ? replyRaw.trim()
+      : String((raw as { text?: unknown }).text ?? '').trim()
   const id = String(
     (raw as { conversation_id?: unknown }).conversation_id ?? conversationId
   ).trim() || conversationId
@@ -45,11 +69,20 @@ function parseTurnFromDone(raw: unknown, conversationId: string): AgentV2TurnRes
   }
 }
 
+function textFromDeltaPayload(payload: unknown): string {
+  if (payload && typeof payload === 'object') {
+    return String((payload as { text?: unknown }).text ?? '')
+  }
+  return String(payload ?? '')
+}
+
 /**
- * Consume an SSE body shaped like v1 chat stream:
- * - event: delta  data: {"text":"…"}
- * - event: done   data: turn result JSON (same as POST …/messages)
- * Returns null when the response is not SSE (caller should fall back to sync).
+ * Consume an SSE body for agent v2.
+ * Resolves as soon as a terminal turn is known — do **not** wait for the
+ * TCP／stream close (keep-alive proxies can leave the body open forever and
+ * would otherwise leave ChatPanel stuck on「正在整理回覆」).
+ * Returns null when the response is not SSE or yields no usable turn
+ * (caller should fall back to sync POST …/messages).
  */
 export async function consumeAgentV2Sse(
   res: Response,
@@ -66,6 +99,15 @@ export async function consumeAgentV2Sse(
   let buffer = ''
   let full = ''
   let turn: AgentV2TurnResult | null = null
+
+  const finish = async (result: AgentV2TurnResult | null) => {
+    try {
+      await reader.cancel()
+    } catch {
+      // Stream may already be closed.
+    }
+    return result
+  }
 
   while (true) {
     const { done, value } = await reader.read()
@@ -97,10 +139,9 @@ export async function consumeAgentV2Sse(
         // plain text delta
       }
 
-      if (eventName === 'delta') {
-        const chunk = payload && typeof payload === 'object'
-          ? String((payload as { text?: unknown }).text ?? '')
-          : String(payload ?? '')
+      // Core: reply_delta；legacy／v1-like: delta
+      if (eventName === 'delta' || eventName === 'reply_delta') {
+        const chunk = textFromDeltaPayload(payload)
         if (chunk) {
           full += chunk
           handlers.onDelta?.(chunk)
@@ -109,9 +150,7 @@ export async function consumeAgentV2Sse(
       }
 
       if (eventName === 'replace' || eventName === 'message') {
-        const text = payload && typeof payload === 'object'
-          ? String((payload as { text?: unknown }).text ?? '')
-          : String(payload ?? '')
+        const text = textFromDeltaPayload(payload)
         if (text) {
           full = text
           handlers.onReplace?.(text)
@@ -119,11 +158,39 @@ export async function consumeAgentV2Sse(
         continue
       }
 
-      if (eventName === 'done') {
+      // Core: turn_completed carries the sync turn payload.
+      if (eventName === 'turn_completed') {
         turn = parseTurnFromDone(payload, conversationId)
         if (!turn.reply.text && full) {
           turn = { ...turn, reply: { text: full } }
         }
+        return await finish(turn)
+      }
+
+      if (eventName === 'done') {
+        // Core sends done:{"ok":true} after turn_completed — not a turn body.
+        // Legacy sends done with the full turn JSON.
+        if (isAgentV2TurnPayload(payload)) {
+          turn = parseTurnFromDone(payload, conversationId)
+          if (!turn.reply.text && full) {
+            turn = { ...turn, reply: { text: full } }
+          }
+          return await finish(turn)
+        }
+        if (full) {
+          return await finish({
+            conversation_id: conversationId,
+            state: '',
+            missing: [],
+            reply: { text: full },
+            actions: []
+          })
+        }
+        if (turn) {
+          return await finish(turn)
+        }
+        // Terminal ack with no turn／deltas → let caller sync-fall back.
+        return await finish(null)
       }
     }
   }
