@@ -700,13 +700,16 @@ export function buildTurnActionsVisibility(input: {
     const guidanceSuppressed = shouldSuppressGuidanceCtas({
       labReportQuizActive: Boolean(ctx.labReportQuizActive)
     })
+    // Upload paints only when this turn's RA includes ask_report (projectGates).
+    // Do **not** gate on hasReportAnalysis / goalSelectActive: journey.hasAnalysis
+    // may be true from ReportDataDock restore of a member's historical report
+    // while this conversation has no bound report_id (agent v2). Core owns
+    // whether to ask — ask_report on the wire wins.
     const canShowUpload = historicalRound
       ? replyActions.actions.some(action => action.type === 'ask_report')
       : (!guidanceSuppressed
         && !ctx.readonlyMode
         && !ctx.escalated
-        && !ctx.hasReportAnalysis
-        && !(ctx.goalSelectActive && !ctx.hasReportAnalysis)
         && !ctx.pathEntryPending)
     const canShowCheckup = historicalRound
       ? replyActions.actions.some(action => action.type === 'offer_checkup')

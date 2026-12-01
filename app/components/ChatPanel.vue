@@ -1525,6 +1525,10 @@ async function resetAgentV2Conversation() {
  * Show ReportDataDock on /chat/v2 the same way as /chat when a report exists.
  * Uses journey report fields + GET /health-reports／{id} only — never
  * ensureConversation / attachReport / stream (no v1 conversation writes).
+ *
+ * Dock-only: setting journey.hasAnalysis here must **not** suppress this
+ * turn's ask_report upload CTA (buildTurnActionsVisibility trusts RA).
+ * Session POST report_id still uses agentV2BoundReportId only.
  */
 async function restoreAgentV2ReportDock() {
   if (readonly.value) {
@@ -1553,7 +1557,8 @@ async function restoreAgentV2ReportDock() {
     rememberReport(report)
 
     if (report.status === 'ready' || report.status === 'needs_review') {
-      // Report UI fields only — do not touch conversationId / messages.
+      // Report UI fields only — do not touch conversationId / messages /
+      // agentV2BoundReportId (historical member report ≠ this-session bind).
       journey.reportId = reportId
       journey.hasAnalysis = true
       journey.reportDockOpen = true

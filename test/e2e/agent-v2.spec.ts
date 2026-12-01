@@ -496,6 +496,80 @@ test('agent v2 report within_6m shows ask_report upload alone', async ({
   await expect(next.getByTestId('chat-quiz-option-upload_report')).toHaveCount(0)
 })
 
+test('agent v2 ask_report upload shows even when member has historical ready report', async ({
+  page,
+  goto
+}) => {
+  // Member history restores ReportDataDock (journey.hasAnalysis=true) but this
+  // conversation is unbound — core still sends ask_report and the bubble CTA
+  // must paint.
+  const historicalReportId = 'cccccccc-cccc-cccc-cccc-cccccccccccc'
+  await mockAgentV2Api(page, 'report')
+
+  await page.addInitScript((reportId) => {
+    localStorage.setItem('candor.unpaid.journey', JSON.stringify({
+      conversationId: null,
+      reportId,
+      hasAnalysis: true,
+      reportDockOpen: false,
+      reportDockCollapsed: true,
+      reportInterpretSent: true,
+      reportAskActive: false,
+      conversationPath: null,
+      messages: []
+    }))
+    localStorage.removeItem('candor.agent.v2.boundReportByConversation')
+  }, historicalReportId)
+
+  await page.route('**/api/v1/health-reports**', async (route) => {
+    const request = route.request()
+    if (request.method() !== 'GET') {
+      await route.fallback()
+      return
+    }
+    const path = new URL(request.url()).pathname.replace(/\/$/, '')
+    const ok = (data: unknown) => route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ status: 'success', data })
+    })
+    if (path.endsWith('/health-reports')) {
+      await ok({
+        reports: [{
+          id: historicalReportId,
+          status: 'ready',
+          created_at: '2026-01-01T00:00:00Z',
+          page_count: 1
+        }],
+        total: 1
+      })
+      return
+    }
+    if (path.endsWith(`/health-reports/${historicalReportId}`)) {
+      await ok({
+        id: historicalReportId,
+        status: 'ready',
+        page_count: 1,
+        extraction_confidence: 0.9,
+        results: []
+      })
+      return
+    }
+    await route.fallback()
+  })
+
+  await goto('/chat/v2', { waitUntil: 'hydration' })
+  await expect(page.getByTestId('chat-report-dock')).toBeVisible({ timeout: 15_000 })
+
+  const last = page.getByTestId('chat-last-reply')
+  await expect(last.getByTestId('chat-quiz-option-within_6m')).toBeVisible({ timeout: 15_000 })
+  await last.getByTestId('chat-quiz-option-within_6m').click()
+
+  const next = page.getByTestId('chat-last-reply')
+  await expect(next).toContainText('請上傳您的報告', { timeout: 15_000 })
+  await expect(next.getByTestId('chat-message-upload')).toBeVisible({ timeout: 15_000 })
+})
+
 test('agent v2 report none sends cta_answer then LabFollowup (no re-ask)', async ({
   page,
   goto
