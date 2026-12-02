@@ -38,7 +38,10 @@ import {
   resolveAgentV2ProfileCtaGapCode,
   setBoundReportForConversation
 } from '../../app/utils/agent-v2'
-import { isAgentV2StreamingFlag } from '../../app/utils/agent-v2-stream'
+import {
+  isAgentV2StreamingFlag,
+  isAgentV2TurnPayload
+} from '../../app/utils/agent-v2-stream'
 
 describe('agent-v2 helpers', () => {
   it('parses the feature flag as opt-in (default off)', () => {
@@ -714,6 +717,16 @@ describe('agent-v2 helpers', () => {
     expect(isAgentV2StreamingFlag('1')).toBe(true)
     expect(isAgentV2StreamingFlag(true)).toBe(true)
   })
+
+  it('detects sync turn payloads vs done:{ok:true} acks', () => {
+    expect(isAgentV2TurnPayload({ ok: true })).toBe(false)
+    expect(isAgentV2TurnPayload({ conversation_id: 'c1' })).toBe(false)
+    expect(isAgentV2TurnPayload({
+      conversation_id: 'c1',
+      reply: { text: '你好' },
+      actions: []
+    })).toBe(true)
+  })
 })
 
 describe('agent-v2 isolation wiring', () => {
@@ -863,8 +876,10 @@ describe('agent-v2 isolation wiring', () => {
     expect(sendSlice).toContain('reportId')
     expect(sendSlice).toMatch(/ctaAnswer:\s*opts\.ctaAnswer,\s*reportId/)
     const resetIdx = chatPanel.indexOf('async function resetAgentV2Conversation')
-    const resetSlice = chatPanel.slice(resetIdx, resetIdx + 1200)
+    const resetSlice = chatPanel.slice(resetIdx, resetIdx + 1600)
     expect(resetSlice).toContain('clearAgentV2BoundReportForConversation')
+    expect(resetSlice).toContain('agentV2SendGeneration')
+    expect(chatPanel).toMatch(/let agentV2SendGeneration = 0/)
     const api = readFileSync(resolve('app/composables/useAgentV2Api.ts'), 'utf8')
     expect(api).toMatch(/buildAgentV2TextMessageBody/)
     expect(api).toMatch(/reportId:\s*opts\.reportId/)

@@ -611,6 +611,12 @@ const agentV2ConversationId = ref<string | null>(null)
  */
 const agentV2BoundReportId = ref<string | null>(null)
 let pollGeneration = 0
+/**
+ * Bumps on agent-v2 reset accept so an in-flight send／stream cannot apply a
+ * stale turn onto the fresh conversation or leave `pending` stuck after the
+ * reset path already cleared it.
+ */
+let agentV2SendGeneration = 0
 
 function focusChatInput() {
   void nextTick(() => {
@@ -1397,6 +1403,7 @@ async function sendAgentV2Text(
   if (!text || pending.value || !agentV2ConversationId.value) {
     return
   }
+  const sendGeneration = agentV2SendGeneration
   pending.value = true
   const conversationId = agentV2ConversationId.value
   // Prefer explicit opts; else the conversation-scoped bind (never journey alone).
@@ -1404,6 +1411,7 @@ async function sendAgentV2Text(
     ? opts.reportId
     : agentV2BoundReportId.value
   let liveId: string | null = null
+  const isCurrentSend = () => sendGeneration === agentV2SendGeneration
   try {
     // LY6: optional SSE when NUXT_PUBLIC_AGENT_V2_STREAMING=1; else sync.
     const turn = await agentV2Api.sendMessageMaybeStream(
@@ -1411,6 +1419,9 @@ async function sendAgentV2Text(
       text,
       {
         onDelta: (chunk) => {
+          if (!isCurrentSend()) {
+            return
+          }
           if (!liveId) {
             if (!opts.alreadyAppendedUser) {
               agentV2Messages.value.push(makeMessage('user', text))
@@ -1429,6 +1440,9 @@ async function sendAgentV2Text(
           }
         },
         onReplace: (full) => {
+          if (!isCurrentSend()) {
+            return
+          }
           if (!liveId) {
             if (!opts.alreadyAppendedUser) {
               agentV2Messages.value.push(makeMessage('user', text))
@@ -1445,6 +1459,9 @@ async function sendAgentV2Text(
       },
       { ctaAnswer: opts.ctaAnswer, reportId }
     )
+    if (!isCurrentSend()) {
+      return
+    }
     if (liveId) {
       // Drop the live bubble; applyAgentV2Turn will append the final assistant.
       const idx = agentV2Messages.value.findIndex(item => item.id === liveId)
@@ -1459,14 +1476,21 @@ async function sendAgentV2Text(
     await nextTick()
     scrollToLatest('smooth')
   } catch {
+    if (!isCurrentSend()) {
+      return
+    }
     liveAssistantId.value = null
     if (!opts.alreadyAppendedUser) {
       agentV2Messages.value.push(makeMessage('user', text))
     }
     pushAgentV2FailedBubble({ kind: 'message', text })
   } finally {
-    pending.value = false
-    liveAssistantId.value = null
+    // Only the active generation may clear pending — a superseded send must
+    // not wipe the reset／boot pending flag or a newer in-flight turn.
+    if (isCurrentSend()) {
+      pending.value = false
+      liveAssistantId.value = null
+    }
   }
 }
 
@@ -1498,11 +1522,17 @@ async function resetAgentV2Conversation() {
   if (resetting.value) {
     return
   }
+  // Dismiss／cancel must leave the open conversation untouched (no pending
+  // flip, no id clear, no send-generation bump) so a follow-up message still
+  // lands on the same transcript and can clear「正在整理回覆」.
   if (!window.confirm(t('chat.resetConfirm'))) {
     return
   }
   resetting.value = true
+  // Invalidate any in-flight send／SSE before clearing local state.
+  agentV2SendGeneration += 1
   pending.value = false
+  liveAssistantId.value = null
   input.value = ''
   // Drop session bind with the old conversation so the new one does not
   // re-send a stale report_id (dock may still show journey.reportId).

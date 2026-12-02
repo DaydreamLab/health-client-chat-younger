@@ -277,7 +277,9 @@ export function useAgentV2Api() {
         body: JSON.stringify(body)
       })
       const streamed = await consumeAgentV2Sse(res, id, handlers)
-      if (streamed) {
+      // Empty／ack-only stream results are not usable — fall back to sync
+      // POST …/messages so ChatPanel can clear「正在整理回覆」with a real reply.
+      if (streamed && (streamed.reply.text || streamed.actions.length > 0)) {
         return streamed
       }
     } catch {

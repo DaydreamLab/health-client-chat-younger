@@ -82,6 +82,87 @@ test('agent v2 failed message shows retry CTA and recovers', async ({
   await expect(page.getByTestId('chat-view-recommend')).toBeVisible({ timeout: 15_000 })
 })
 
+/**
+ * Beta run31: dismiss「重新開始」confirm, then send another message whose
+ * POST …/messages 200 arrives after a delay — reply must render and
+ *「正在整理回覆」must clear. Conversation id must stay the same (not reset).
+ */
+test('agent v2 dismiss reset confirm then delayed reply still clears thinking', async ({
+  page,
+  goto
+}) => {
+  test.setTimeout(60_000)
+  await mockAgentV2Api(page, 'ready')
+  await goto('/chat/v2', { waitUntil: 'hydration' })
+  await expect(page.getByTestId('chat-input')).toBeEnabled({ timeout: 15_000 })
+
+  await page.getByTestId('chat-input').fill('第一則正常訊息')
+  await page.getByTestId('chat-send').click()
+  await expect(page.getByTestId('chat-transcript')).toContainText('已收到', {
+    timeout: 15_000
+  })
+  await expect(page.getByTestId('chat-thinking')).toHaveCount(0)
+
+  const conversationIdBefore = await page.evaluate(() =>
+    localStorage.getItem('candor.agent.v2.conversationId')
+  )
+  expect(conversationIdBefore).toBeTruthy()
+
+  page.once('dialog', async (dialog) => {
+    expect(dialog.type()).toBe('confirm')
+    await dialog.dismiss()
+  })
+  await page.getByTestId('chat-reset').click()
+
+  // Dismiss leaves the same conversation; transcript still has the first turn.
+  await expect(page.getByTestId('chat-transcript')).toContainText('第一則正常訊息')
+  const conversationIdAfterDismiss = await page.evaluate(() =>
+    localStorage.getItem('candor.agent.v2.conversationId')
+  )
+  expect(conversationIdAfterDismiss).toBe(conversationIdBefore)
+
+  // Second POST …/messages: 200 with reply after a delay (run31 ~15s shape).
+  let delayedPosts = 0
+  await page.route('**/api/v2/conversations/*/messages', async (route) => {
+    if (route.request().method() !== 'POST') {
+      await route.fallback()
+      return
+    }
+    delayedPosts += 1
+    await new Promise(resolve => setTimeout(resolve, 1500))
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        status: 'success',
+        data: {
+          conversation_id: conversationIdBefore,
+          state: 'cta_offered',
+          missing: [],
+          reply: { text: '維生素D建議攝取量依個人狀況而定，一般成人約每日 800–2000 IU。' },
+          actions: [{ key: 'offer_recommend', label: '取得專屬保健品方案' }]
+        }
+      })
+    })
+  })
+
+  await page.getByTestId('chat-input').fill('維生素D建議攝取多少？')
+  await page.getByTestId('chat-send').click()
+  await expect(page.getByTestId('chat-thinking')).toBeVisible({ timeout: 5_000 })
+
+  await expect(page.getByTestId('chat-last-reply')).toContainText('維生素D建議攝取量', {
+    timeout: 15_000
+  })
+  await expect(page.getByTestId('chat-thinking')).toHaveCount(0)
+  await expect(page.getByTestId('chat-view-recommend')).toBeVisible()
+  expect(delayedPosts).toBeGreaterThanOrEqual(1)
+
+  const conversationIdFinal = await page.evaluate(() =>
+    localStorage.getItem('candor.agent.v2.conversationId')
+  )
+  expect(conversationIdFinal).toBe(conversationIdBefore)
+})
+
 test('agent v2 shows citations and expert booking from actions (LY6)', async ({
   page,
   goto
